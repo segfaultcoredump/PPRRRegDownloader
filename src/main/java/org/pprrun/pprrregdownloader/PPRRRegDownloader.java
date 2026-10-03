@@ -269,7 +269,10 @@ public class PPRRRegDownloader extends Application {
         try {
             // Save registration data to the allreg file
 
+            //TODO: use Cp1252 on windows, utf-8 everywhere else.
+            
             Files.write(regFile, output);
+            Files.write(regFile,output,Charset.forName("Cp1252"));
             Alert alert = new Alert(AlertType.INFORMATION);
             alert.setTitle("File Saved");
             alert.setHeaderText(null);
@@ -283,17 +286,22 @@ public class PPRRRegDownloader extends Application {
     }
 
     private void setupTableColumns() {
+        List<String> list = List.of("Bib", "FirstName", "LastName","Sex","Age","City","St");
+        
         // Clear the existing table columns
         registrationsTableView.getColumns().clear();
-
+        
         mainConfig.getJSONArray("fieldlist").forEach(s -> {
             if (s instanceof String col) {
                 TableColumn<Registration, String> newTC = new TableColumn<>(col);
                 newTC.setCellValueFactory(cellData -> new SimpleStringProperty(cellData.getValue().getVal(col)));
                 registrationsTableView.getColumns().add(newTC);
+                if (list.contains(col)) newTC.setVisible(true);
+                else newTC.setVisible(false);
             }
         });
         registrationsTableView.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_SUBSEQUENT_COLUMNS);
+        registrationsTableView.setTableMenuButtonVisible(true);
     }
 
     private void updateFilterPredicate() {

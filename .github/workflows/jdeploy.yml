@@ -4,9 +4,8 @@
 name: jDeploy CI with Maven
 
 on:
-  push:
-    branches: ['*']
-    tags: ['*']
+  release:
+    types: [published]
 
 jobs:
   build:
