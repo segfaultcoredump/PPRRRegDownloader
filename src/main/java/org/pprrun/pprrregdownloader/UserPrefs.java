@@ -79,6 +79,17 @@ public class UserPrefs {
         return hex.isEmpty() ? "" : new String(HexFormat.of().parseHex(hex));
     }
 
+    // "V1" (legacy api_key/api_secret) or "V2" (rsu_api_key + X-RSU-API-SECRET).
+    // Keys saved before the type was recorded are legacy V1 keys; with nothing
+    // saved, default to V2.
+    public void setRSUApiKeyType(String keyType) {
+        prefs.put("rsuApiKeyType", keyType);
+    }
+
+    public String getRSUApiKeyType() {
+        return prefs.get("rsuApiKeyType", getRSUApiKey().isEmpty() ? "V2" : "V1");
+    }
+
     public void setRSUApiKey(String apiKey) {
         prefs.put("rsuApiKey", apiKey);
     }

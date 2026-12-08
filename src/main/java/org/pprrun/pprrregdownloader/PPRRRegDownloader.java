@@ -90,10 +90,34 @@ public class PPRRRegDownloader extends Application {
     private static final String RSU_API_BASE = "https://api.runsignup.com/Rest";
     private static final String RSU_API_REGISTER_URL = "https://runsignup.com/API/Register";
 
-    record RsuCredentials(String apiKey, String apiSecret, String regToken, String regSecret) {
+    // RSU API key flavors. V1 (legacy) keys are sent as the api_key/api_secret
+    // GET parameters; V2 keys as the rsu_api_key GET parameter plus the
+    // X-RSU-API-SECRET header.
+    enum RsuKeyType {
+        V1("RSU API Key V1 (Legacy)"),
+        V2("RSU API Key V2");
+
+        private final String label;
+
+        RsuKeyType(String label) {
+            this.label = label;
+        }
+
+        static RsuKeyType parse(String name) {
+            return "V2".equals(name) ? V2 : V1;
+        }
+
+        @Override
+        public String toString() {
+            return label;
+        }
+    }
+
+    record RsuCredentials(RsuKeyType keyType, String apiKey, String apiSecret, String regToken, String regSecret) {
 
         static RsuCredentials from(JSONObject cfg) {
             return new RsuCredentials(
+                    RsuKeyType.parse(cfg.optString("rsuApiKeyType", "")),
                     cfg.optString("rsuApiKey", ""),
                     cfg.optString("rsuApiSecret", ""),
                     cfg.optString("rsuApiReg", ""),
@@ -105,12 +129,19 @@ public class PPRRRegDownloader extends Application {
     // contain a query string (e.g. "...?format=json").
     private static HttpRequest rsuGet(String url, RsuCredentials creds) {
         StringBuilder fullURL = new StringBuilder(url);
-        fullURL.append("&api_key=").append(URLEncoder.encode(creds.apiKey(), StandardCharsets.UTF_8));
-        fullURL.append("&api_secret=").append(URLEncoder.encode(creds.apiSecret(), StandardCharsets.UTF_8));
+        if (creds.keyType() == RsuKeyType.V2) {
+            fullURL.append("&rsu_api_key=").append(URLEncoder.encode(creds.apiKey(), StandardCharsets.UTF_8));
+        } else {
+            fullURL.append("&api_key=").append(URLEncoder.encode(creds.apiKey(), StandardCharsets.UTF_8));
+            fullURL.append("&api_secret=").append(URLEncoder.encode(creds.apiSecret(), StandardCharsets.UTF_8));
+        }
         if (!creds.regToken().isBlank()) {
             fullURL.append("&rsu_api_reg=").append(URLEncoder.encode(creds.regToken(), StandardCharsets.UTF_8));
         }
         HttpRequest.Builder builder = HttpRequest.newBuilder().uri(URI.create(fullURL.toString()));
+        if (creds.keyType() == RsuKeyType.V2) {
+            builder.header("X-RSU-API-SECRET", creds.apiSecret());
+        }
         if (!creds.regSecret().isBlank()) {
             builder.header("X-RSU-API-REG-SECRET", creds.regSecret());
         }
@@ -688,6 +719,14 @@ public class PPRRRegDownloader extends Application {
         page2Grid.setVgap(10);
         page2Grid.setHgap(10);
 
+        page2Grid.add(new Label("API Key Type:"), 0, row);
+        ComboBox<RsuKeyType> rsuApiKeyTypeComboBox = new ComboBox<>();
+        rsuApiKeyTypeComboBox.getItems().addAll(RsuKeyType.values());
+        rsuApiKeyTypeComboBox.getSelectionModel().select(RsuKeyType.parse(userPrefs.getRSUApiKeyType()));
+        rsuApiKeyTypeComboBox.setMaxWidth(Double.MAX_VALUE);
+        GridPane.setHgrow(rsuApiKeyTypeComboBox, Priority.ALWAYS);
+        page2Grid.add(rsuApiKeyTypeComboBox, 1, row++);
+
         page2Grid.add(new Label("API Key:"), 0, row);
         TextField rsuApiKeyTextField = createTextField("rsuApiKey");
         rsuApiKeyTextField.setText(userPrefs.getRSUApiKey());
@@ -734,6 +773,10 @@ public class PPRRRegDownloader extends Application {
                     pane2OkayToGo.setValue(false);
                     loginSuccessLabel.setText("Unchecked");
                 }));
+        rsuApiKeyTypeComboBox.valueProperty().addListener((observable, oldValue, newValue) -> {
+            pane2OkayToGo.setValue(false);
+            loginSuccessLabel.setText("Unchecked");
+        });
 
         validateButton.setOnAction((event) -> {
             // There is no login call for the key/secret
@@ -742,8 +785,9 @@ public class PPRRRegDownloader extends Application {
             // https://api.runsignup.com/Rest/races?format=json&include_event_days=T
             // &page=1&results_per_page=50&sort=name+ASC
             // &start_date=2024-05-27&end_date=2024-05-27
-            // &api_key=KEY&api_secret=SECRET&rsu_api_reg=TOKEN (+ X-RSU-API-REG-SECRET header)
+            // + key/secret and reg token/secret, added by rsuGet()
             RsuCredentials creds = new RsuCredentials(
+                    rsuApiKeyTypeComboBox.getValue(),
                     rsuApiKeyTextField.getText().trim(),
                     rsuApiSecretTextField.getText().trim(),
                     rsuApiRegTextField.getText().trim(),
@@ -773,6 +817,7 @@ public class PPRRRegDownloader extends Application {
                         if (responseSize > 0 && responseSize < 50) {
                             pane2OkayToGo.setValue(true);
                             loginSuccessLabel.setText("Valid");
+                            setupData.put("rsuApiKeyType", creds.keyType().name());
                             setupData.put("rsuApiKey", creds.apiKey());
                             setupData.put("rsuApiSecret", creds.apiSecret());
                             setupData.put("rsuApiReg", creds.regToken());
@@ -1226,6 +1271,7 @@ public class PPRRRegDownloader extends Application {
 
                 // Save the RSU API credentials to the global prefs
                 RsuCredentials creds = RsuCredentials.from(setupData);
+                userPrefs.setRSUApiKeyType(creds.keyType().name());
                 userPrefs.setRSUApiKey(creds.apiKey());
                 userPrefs.setRSUApiSecret(creds.apiSecret());
                 userPrefs.setRSUApiReg(creds.regToken());
@@ -1265,6 +1311,7 @@ public class PPRRRegDownloader extends Application {
                 mainConfig.put("RegFile", setupData.getJSONObject("PPRRScoreFieldList").getString("RegFile"));
 
                 // Stash the RSU API credentials
+                mainConfig.put("rsuApiKeyType", creds.keyType().name());
                 mainConfig.put("rsuApiKey", creds.apiKey());
                 mainConfig.put("rsuApiSecret", creds.apiSecret());
                 mainConfig.put("rsuApiReg", creds.regToken());
