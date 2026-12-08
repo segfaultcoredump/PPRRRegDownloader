@@ -58,17 +58,73 @@ public class UserPrefs {
         return prefs.get(key, "");
     }
     
-    public void setRSUPassword(String password){
-        prefs.put("RSUPassword", HexFormat.of().formatHex(password.getBytes()));
+    // Legacy (pre API-key-only) preference keys. Only API key/secret values
+    // stored under these keys may be migrated; an email/password must not be.
+    private static final String LEGACY_LOGIN_TYPE = "rsuLoginType";
+    private static final String LEGACY_USERNAME = "rsuUsername";
+    private static final String LEGACY_PASSWORD = "RSUPassword";
+
+    private boolean legacyLoginWasApi() {
+        return "API".equals(prefs.get(LEGACY_LOGIN_TYPE, ""));
     }
-    
-    // Uber simple obfuscation. 
-    // Don't rely on this to actually protect your password.
-    public String getRSUPassword(){
-        if (!"".equals(prefs.get("RSUPassword",""))){
-            return new String(HexFormat.of().parseHex(prefs.get("RSUPassword","")));
-        } else return "";
+
+    // Uber simple obfuscation.
+    // Don't rely on this to actually protect your secrets.
+    private void putObfuscated(String key, String value) {
+        prefs.put(key, HexFormat.of().formatHex(value.getBytes()));
     }
-    
-    
+
+    private String getObfuscated(String key) {
+        String hex = prefs.get(key, "");
+        return hex.isEmpty() ? "" : new String(HexFormat.of().parseHex(hex));
+    }
+
+    public void setRSUApiKey(String apiKey) {
+        prefs.put("rsuApiKey", apiKey);
+    }
+
+    public String getRSUApiKey() {
+        String apiKey = prefs.get("rsuApiKey", "");
+        if (apiKey.isEmpty() && legacyLoginWasApi()) {
+            return prefs.get(LEGACY_USERNAME, "");
+        }
+        return apiKey;
+    }
+
+    public void setRSUApiSecret(String secret) {
+        putObfuscated("RSUApiSecret", secret);
+    }
+
+    public String getRSUApiSecret() {
+        String secret = getObfuscated("RSUApiSecret");
+        if (secret.isEmpty() && legacyLoginWasApi()) {
+            return getObfuscated(LEGACY_PASSWORD);
+        }
+        return secret;
+    }
+
+    public void setRSUApiReg(String regToken) {
+        prefs.put("rsuApiReg", regToken);
+    }
+
+    public String getRSUApiReg() {
+        return prefs.get("rsuApiReg", "");
+    }
+
+    public void setRSUApiRegSecret(String regSecret) {
+        putObfuscated("RSUApiRegSecret", regSecret);
+    }
+
+    public String getRSUApiRegSecret() {
+        return getObfuscated("RSUApiRegSecret");
+    }
+
+    // Remove the old username/password login prefs so a stored RSU
+    // password does not linger on disk.
+    public void clearLegacyLoginPrefs() {
+        prefs.remove(LEGACY_LOGIN_TYPE);
+        prefs.remove(LEGACY_USERNAME);
+        prefs.remove(LEGACY_PASSWORD);
+    }
+
 }

@@ -7,7 +7,6 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -44,6 +43,7 @@ import javafx.scene.control.Alert.AlertType;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.ComboBox;
+import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
@@ -83,6 +83,39 @@ public class PPRRRegDownloader extends Application {
     private static final Logger logger = LoggerFactory.getLogger(PPRRRegDownloader.class);
     private static final UserPrefs userPrefs = UserPrefs.getInstance();
     private static final JSONObject mainConfig = new JSONObject();
+
+    // RunSignUp API. As of Jan 1, 2027 all API calls must go to api.runsignup.com
+    // and include the API Caller Registration token (rsu_api_reg GET parameter)
+    // and secret (X-RSU-API-REG-SECRET header).
+    private static final String RSU_API_BASE = "https://api.runsignup.com/Rest";
+    private static final String RSU_API_REGISTER_URL = "https://runsignup.com/API/Register";
+
+    record RsuCredentials(String apiKey, String apiSecret, String regToken, String regSecret) {
+
+        static RsuCredentials from(JSONObject cfg) {
+            return new RsuCredentials(
+                    cfg.optString("rsuApiKey", ""),
+                    cfg.optString("rsuApiSecret", ""),
+                    cfg.optString("rsuApiReg", ""),
+                    cfg.optString("rsuApiRegSecret", ""));
+        }
+    }
+
+    // Build an authenticated GET request to the RSU API. The url must already
+    // contain a query string (e.g. "...?format=json").
+    private static HttpRequest rsuGet(String url, RsuCredentials creds) {
+        StringBuilder fullURL = new StringBuilder(url);
+        fullURL.append("&api_key=").append(URLEncoder.encode(creds.apiKey(), StandardCharsets.UTF_8));
+        fullURL.append("&api_secret=").append(URLEncoder.encode(creds.apiSecret(), StandardCharsets.UTF_8));
+        if (!creds.regToken().isBlank()) {
+            fullURL.append("&rsu_api_reg=").append(URLEncoder.encode(creds.regToken(), StandardCharsets.UTF_8));
+        }
+        HttpRequest.Builder builder = HttpRequest.newBuilder().uri(URI.create(fullURL.toString()));
+        if (!creds.regSecret().isBlank()) {
+            builder.header("X-RSU-API-REG-SECRET", creds.regSecret());
+        }
+        return builder.build();
+    }
 
     private static final StringProperty eventName = new SimpleStringProperty("TBD");
     private static final StringProperty eventDate = new SimpleStringProperty("TBD");
@@ -336,44 +369,6 @@ public class PPRRRegDownloader extends Application {
         });
     }
 
-    private void updateRSUKeys() {
-
-        StringBuilder postData = new StringBuilder();
-        postData.append("email=");
-        postData.append(URLEncoder.encode(mainConfig.getString("rsuUsername"), StandardCharsets.UTF_8));
-        postData.append("&password=");
-        postData.append(URLEncoder.encode(mainConfig.getString("rsuPassword"), StandardCharsets.UTF_8));
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create("https://runsignup.com/Rest/login?format=json&supports_nb=T"))
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .POST(BodyPublishers.ofString(postData.toString()))
-                .build();
-
-        HttpClient client = HttpClient.newHttpClient();
-
-        try {
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-
-            if (response.statusCode() == 200) {
-                JSONObject rsuResponse = new JSONObject(response.body());
-                if (rsuResponse.has("tmp_key")) {
-
-                    logger.debug("updateRSUKeys -> RSU Response: {}", response.body());
-                    mainConfig.put("rsuTempKey", rsuResponse.get("tmp_key"));
-                    mainConfig.put("rsuTempSecret", rsuResponse.get("tmp_secret"));
-                    logger.debug(" RSU Temp Key/Secret: {} / {}", rsuResponse.get("tmp_key"), rsuResponse.get("tmp_secret"));
-                } else {
-                    logger.error("Error in RSU Login: {} ", response.body());
-                }
-            } else {
-                logger.error("Error in RSU Login: {} ", response.body());
-            }
-        } catch (Exception ex) {
-            logger.error("Exception in HttpClient response: ", ex);
-
-        }
-    }
-
     private void downloadReg() {
         // clear existing registrations
         registrationList.clear();
@@ -394,27 +389,14 @@ public class PPRRRegDownloader extends Application {
                     try {
                         do {
 
-                            if (!mainConfig.has("rsuTempKey") && !mainConfig.get("rsuLoginType").equals("API")) {
-                                updateRSUKeys();
-                            }
-
                             StringBuilder rsuURL = new StringBuilder();
-                            rsuURL.append("https://runsignup.com/Rest/race/").append(mainConfig.get("race_id"));
+                            rsuURL.append(RSU_API_BASE).append("/race/").append(mainConfig.get("race_id"));
                             rsuURL.append("/participants?format=json&event_id=").append(event);
                             rsuURL.append("&page=").append(page.toString()).append("&results_per_page=1000");
                             rsuURL.append("&include_user_anonymous_flag=T&include_questions=T&include_registration_addons=T&supports_nb=T");
-                            if (mainConfig.get("rsuLoginType").equals("API")) {
-                                rsuURL.append("&api_key=").append(mainConfig.get("rsuUsername"));
-                                rsuURL.append("&api_secret=").append(mainConfig.get("rsuPassword"));
-                            } else {
-                                rsuURL.append("&tmp_key=").append(mainConfig.get("rsuTempKey"));
-                                rsuURL.append("&tmp_secret=").append(mainConfig.get("rsuTempSecret"));
-                            }
 
                             logger.debug("Participant request for race_id={} and event_id={}: {}", mainConfig.get("race_id"), event, rsuURL.toString());
-                            HttpRequest request = HttpRequest.newBuilder()
-                                    .uri(URI.create(rsuURL.toString()))
-                                    .build();
+                            HttpRequest request = rsuGet(rsuURL.toString(), RsuCredentials.from(mainConfig));
 
                             HttpClient client = HttpClient.newHttpClient();
 
@@ -513,11 +495,13 @@ public class PPRRRegDownloader extends Application {
                                         }
                                         page++;
                                     } else {
+                                        // API keys can't be refreshed, so a retry would just fail again
                                         logger.error("Error in RSU Participant request: {} ", response.body());
-                                        updateRSUKeys();
+                                        regReturned = 0;
                                     }
                                 } else {
                                     logger.error("Error in RSU response: {} ", response.body());
+                                    regReturned = 0;
                                 }
                             } catch (Exception ex) {
                                 logger.error("Exception in HttpClient response: ", ex);
@@ -693,10 +677,10 @@ public class PPRRRegDownloader extends Application {
 
         /////////////////////////////////
         //
-        // Wizard Pane 2: RSU Login Information
+        // Wizard Pane 2: RSU API Credentials
         // 
-        // Username, password
-        // onExit, do a login and stash the temp key and secret
+        // API key/secret plus the API Caller Registration token/secret
+        // Validate by fetching the races on the event date
         BooleanProperty pane2OkayToGo = new SimpleBooleanProperty(false);
         row = 0;
 
@@ -704,32 +688,38 @@ public class PPRRRegDownloader extends Application {
         page2Grid.setVgap(10);
         page2Grid.setHgap(10);
 
-        page2Grid.add(new Label("Login Method:"), 0, row);
-        ComboBox<String> rsuLoginTypeComboBox = new ComboBox<>();
-        rsuLoginTypeComboBox.getItems().addAll("Username / Password", "API Key/Secret");
-        if (userPrefs.getGlobalPrefs("rsuLoginType").equals("API")) {
-            rsuLoginTypeComboBox.getSelectionModel().select("API Key/Secret");
-        } else {
-            rsuLoginTypeComboBox.getSelectionModel().select("Username / Password");
-        }
-        GridPane.setHgrow(rsuLoginTypeComboBox, Priority.ALWAYS);
-        page2Grid.add(rsuLoginTypeComboBox, 1, row++);
+        page2Grid.add(new Label("API Key:"), 0, row);
+        TextField rsuApiKeyTextField = createTextField("rsuApiKey");
+        rsuApiKeyTextField.setText(userPrefs.getRSUApiKey());
+        GridPane.setHgrow(rsuApiKeyTextField, Priority.ALWAYS);
+        page2Grid.add(rsuApiKeyTextField, 1, row++);
 
-        page2Grid.add(new Label("Username / Key:"), 0, row);
-        TextField rsuUsernameTextField = createTextField("rsuUsername");
-        rsuUsernameTextField.setText(userPrefs.getGlobalPrefs("rsuUsername"));
-        GridPane.setHgrow(rsuUsernameTextField, Priority.ALWAYS);
-        page2Grid.add(rsuUsernameTextField, 1, row++);
+        page2Grid.add(new Label("API Secret:"), 0, row);
+        PasswordField rsuApiSecretTextField = new PasswordField();
+        rsuApiSecretTextField.setText(userPrefs.getRSUApiSecret());
+        GridPane.setHgrow(rsuApiSecretTextField, Priority.ALWAYS);
+        page2Grid.add(rsuApiSecretTextField, 1, row++);
 
-        page2Grid.add(new Label("Password / Secret:"), 0, row);
-        PasswordField rsuPasswordTextField = new PasswordField();
-        GridPane.setHgrow(rsuPasswordTextField, Priority.ALWAYS);
-        rsuPasswordTextField.setText(userPrefs.getRSUPassword());
-        GridPane.setHgrow(rsuPasswordTextField, Priority.ALWAYS);
-        page2Grid.add(rsuPasswordTextField, 1, row++);
+        page2Grid.add(new Label("API Caller Reg Token:"), 0, row);
+        TextField rsuApiRegTextField = createTextField("rsuApiReg");
+        rsuApiRegTextField.setText(userPrefs.getRSUApiReg());
+        GridPane.setHgrow(rsuApiRegTextField, Priority.ALWAYS);
+        page2Grid.add(rsuApiRegTextField, 1, row++);
+
+        page2Grid.add(new Label("API Caller Reg Secret:"), 0, row);
+        PasswordField rsuApiRegSecretTextField = new PasswordField();
+        rsuApiRegSecretTextField.setText(userPrefs.getRSUApiRegSecret());
+        GridPane.setHgrow(rsuApiRegSecretTextField, Priority.ALWAYS);
+        page2Grid.add(rsuApiRegSecretTextField, 1, row++);
+
+        Hyperlink rsuRegisterLink = new Hyperlink("Register as an API Caller (required after Jan 1, 2027)");
+        rsuRegisterLink.setOnAction(e -> getHostServices().showDocument(RSU_API_REGISTER_URL));
+        page2Grid.add(rsuRegisterLink, 1, row++);
 
         page2Grid.add(new Label("Status:"), 0, row);
         Button validateButton = new Button("Validate");
+        validateButton.disableProperty().bind(
+                rsuApiKeyTextField.textProperty().isEmpty().or(rsuApiSecretTextField.textProperty().isEmpty()));
         Label loginSuccessLabel = new Label("Unchecked");
         Pane loginSpring = new Pane();
         HBox.setHgrow(loginSpring, Priority.ALWAYS);
@@ -738,115 +728,69 @@ public class PPRRRegDownloader extends Application {
         validateHBox.setAlignment(Pos.CENTER_LEFT);
         page2Grid.add(validateHBox, 1, row++);
 
-        // If the username or password fields change, force a re-validation
-        rsuUsernameTextField.textProperty().addListener((observable, oldValue, newValue) -> {
-            pane2OkayToGo.setValue(false);
-        });
-        rsuPasswordTextField.textProperty().addListener((observable, oldValue, newValue) -> {
-            pane2OkayToGo.setValue(false);
-        });
+        // If any of the credential fields change, force a re-validation
+        List.of(rsuApiKeyTextField, rsuApiSecretTextField, rsuApiRegTextField, rsuApiRegSecretTextField).forEach(tf
+                -> tf.textProperty().addListener((observable, oldValue, newValue) -> {
+                    pane2OkayToGo.setValue(false);
+                    loginSuccessLabel.setText("Unchecked");
+                }));
 
         validateButton.setOnAction((event) -> {
+            // There is no login call for the key/secret
+            // so we will just make a call to /Rest/races and
+            // see how many we get back
+            // https://api.runsignup.com/Rest/races?format=json&include_event_days=T
+            // &page=1&results_per_page=50&sort=name+ASC
+            // &start_date=2024-05-27&end_date=2024-05-27
+            // &api_key=KEY&api_secret=SECRET&rsu_api_reg=TOKEN (+ X-RSU-API-REG-SECRET header)
+            RsuCredentials creds = new RsuCredentials(
+                    rsuApiKeyTextField.getText().trim(),
+                    rsuApiSecretTextField.getText().trim(),
+                    rsuApiRegTextField.getText().trim(),
+                    rsuApiRegSecretTextField.getText().trim());
 
-            // Are we using an api_key/secret or a username / password
-            if (rsuLoginTypeComboBox.getSelectionModel().getSelectedItem().contains("Username")) {
-                StringBuilder postData = new StringBuilder();
-                postData.append("email=");
-                postData.append(URLEncoder.encode(rsuUsernameTextField.getText(), StandardCharsets.UTF_8));
-                postData.append("&password=");
-                postData.append(URLEncoder.encode(rsuPasswordTextField.getText(), StandardCharsets.UTF_8));
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create("https://runsignup.com/Rest/login?format=json&supports_nb=T"))
-                        .header("Content-Type", "application/x-www-form-urlencoded")
-                        .POST(BodyPublishers.ofString(postData.toString()))
-                        .build();
+            StringBuilder requestURL = new StringBuilder();
+            requestURL.append(RSU_API_BASE).append("/races");
+            requestURL.append("?format=json").append("&include_event_days=T");
+            requestURL.append("&page=1&results_per_page=50&sort=name+ASC");
+            requestURL.append("&start_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
+            requestURL.append("&end_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
 
-                HttpClient client = HttpClient.newHttpClient();
+            logger.debug("RSU Get Races Request URL: {}", requestURL.toString());
 
-                try {
-                    HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpRequest request = rsuGet(requestURL.toString(), creds);
 
-                    if (response.statusCode() == 200) {
-                        JSONObject rsuResponse = new JSONObject(response.body());
-                        if (rsuResponse.has("tmp_key")) {
+            HttpClient client = HttpClient.newHttpClient();
+
+            try {
+                HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+                logger.debug("RSU Response: {} ", response.body());
+
+                if (response.statusCode() == 200) {
+                    JSONObject rsuResponse = new JSONObject(response.body());
+                    if (rsuResponse.has("races")) {
+                        int responseSize = rsuResponse.getJSONArray("races").length();
+                        if (responseSize > 0 && responseSize < 50) {
                             pane2OkayToGo.setValue(true);
                             loginSuccessLabel.setText("Valid");
-                            logger.debug("RSU Response: {}", response.body());
-
-                            setupData.put("rsuLoginType", "PASSWORD");
-                            setupData.put("rsuUsername", rsuUsernameTextField.getText());
-                            setupData.put("rsuPassword", rsuPasswordTextField.getText());
-                            setupData.put("rsuTempKey", rsuResponse.get("tmp_key"));
-                            setupData.put("rsuTempSecret", rsuResponse.get("tmp_secret"));
-                            logger.debug(" RSU Temp Key/Secret: {} / {}", rsuResponse.get("tmp_key"), rsuResponse.get("tmp_secret"));
+                            setupData.put("rsuApiKey", creds.apiKey());
+                            setupData.put("rsuApiSecret", creds.apiSecret());
+                            setupData.put("rsuApiReg", creds.regToken());
+                            setupData.put("rsuApiRegSecret", creds.regSecret());
                         } else {
-                            logger.error("Error in RSU Login: {} ", response.body());
-                            pane2OkayToGo.setValue(false);
-                            loginSuccessLabel.setText("Invalid Username or Password!");
+                            loginSuccessLabel.setText("Invalid API Key / Secret");
                         }
                     } else {
                         logger.error("Error in RSU Login: {} ", response.body());
-                        pane2OkayToGo.setValue(false);
-                        loginSuccessLabel.setText("Invalid Username or Password!");
+                        loginSuccessLabel.setText("Invalid API Credentials");
                     }
-
-                } catch (Exception ex) {
-                    logger.error("Exception in HttpClient response: ", ex);
-                    pane2OkayToGo.setValue(false);
-                    loginSuccessLabel.setText("Error in RSU Login Request");
+                } else {
+                    logger.error("Error in RSU Login: {} ", response.body());
+                    loginSuccessLabel.setText("Invalid API Credentials (HTTP " + response.statusCode() + ")");
                 }
-            } else {
-                // There is no login equivalent for the key/secret
-                // so we will just make a call to /Rest/races/ and
-                // see how many we get back
-                // get the list of from RSU
-                // https://runsignup.com/Rest/races?
-                // tmp_key=KEY&tmp_secret=SECRET
-                // &format=json&include_event_days=F&page=1&results_per_page=50&sort=name+ASC
-                // &start_date=2024-05-27&end_date=2024-05-27
-                StringBuilder requestURL = new StringBuilder();
-                requestURL.append("https://runsignup.com/Rest/races");
-                requestURL.append("?api_key=").append(rsuUsernameTextField.getText());
-                requestURL.append("&api_secret=").append(rsuPasswordTextField.getText());
-                requestURL.append("&format=json").append("&include_event_days=T");
-                requestURL.append("&page=1&results_per_page=50&sort=name+ASC");
-                requestURL.append("&start_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
-                requestURL.append("&end_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
-
-                logger.debug("RSU Get Races Request URL: {}", requestURL.toString());
-
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create(requestURL.toString()))
-                        .build();
-
-                HttpClient client = HttpClient.newHttpClient();
-
-                try {
-                    HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-                    logger.debug("RSU Response: {} ", response.body());
-
-                    if (response.statusCode() == 200) {
-                        JSONObject rsuResponse = new JSONObject(response.body());
-                        if (rsuResponse.has("races")) {
-                            int responseSize = rsuResponse.getJSONArray("races").length();
-                            if (responseSize > 0 && responseSize < 50) {
-                                pane2OkayToGo.setValue(true);
-                                loginSuccessLabel.setText("Valid");
-                                setupData.put("rsuLoginType", "API");
-                                setupData.put("rsuUsername", rsuUsernameTextField.getText());
-                                setupData.put("rsuPassword", rsuPasswordTextField.getText());
-                            } else {
-                                loginSuccessLabel.setText("Invalid API Secret / Key");
-                            }
-                        } else {
-                            logger.error("Error in RSU Login: {} ", response.body());
-                        }
-                    } else {
-                        logger.error("Error in RSU Login: {} ", response.body());
-                    }
-                } catch (Exception ex) {
-                    logger.error("Exception in HttpClient response: ", ex);
-                }
+            } catch (Exception ex) {
+                logger.error("Exception in HttpClient response: ", ex);
+                loginSuccessLabel.setText("Error in RSU Request");
             }
 
         });
@@ -865,7 +809,7 @@ public class PPRRRegDownloader extends Application {
         wizardPanes.add(page2);
 
         page2.setContent(page2Grid);
-        page2.setHeaderText("RunSignUp Login");
+        page2.setHeaderText("RunSignUp API Credentials");
 
         /////////////////////////////////
         // 
@@ -927,30 +871,19 @@ public class PPRRRegDownloader extends Application {
                 raceList.clear();
 
                 // get the list of from RSU
-                // https://runsignup.com/Rest/races?
-                // tmp_key=KEY&tmp_secret=SECRET
-                // &format=json&include_event_days=F&page=1&results_per_page=50&sort=name+ASC
-                // &start_date=2024-05-27&end_date=2024-05-27
+                // https://api.runsignup.com/Rest/races?format=json&include_event_days=T
+                // &page=1&results_per_page=50&sort=name+ASC
+                // &start_date=2024-05-27&end_date=2024-05-27 (+ credentials via rsuGet)
                 StringBuilder requestURL = new StringBuilder();
-                requestURL.append("https://runsignup.com/Rest/races");
-
-                if (setupData.get("rsuLoginType").equals("API")) {
-                    requestURL.append("?api_key=").append(setupData.get("rsuUsername"));
-                    requestURL.append("&api_secret=").append(setupData.get("rsuPassword"));
-                } else {
-                    requestURL.append("?tmp_key=").append(setupData.get("rsuTempKey"));
-                    requestURL.append("&tmp_secret=").append(setupData.get("rsuTempSecret"));
-                }
-                requestURL.append("&format=json").append("&include_event_days=T");
+                requestURL.append(RSU_API_BASE).append("/races");
+                requestURL.append("?format=json").append("&include_event_days=T");
                 requestURL.append("&page=1&results_per_page=50&sort=name+ASC");
                 requestURL.append("&start_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
                 requestURL.append("&end_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
 
                 logger.debug("RSU Get Races Request URL: {}", requestURL.toString());
 
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create(requestURL.toString()))
-                        .build();
+                HttpRequest request = rsuGet(requestURL.toString(), RsuCredentials.from(setupData));
 
                 HttpClient client = HttpClient.newHttpClient();
 
@@ -1083,24 +1016,15 @@ public class PPRRRegDownloader extends Application {
                 eventList.clear();
 
                 StringBuilder requestURL = new StringBuilder();
-                requestURL.append("https://runsignup.com/Rest/race/");
+                requestURL.append(RSU_API_BASE).append("/race/");
                 requestURL.append(setupData.get("race_id"));
-                if (setupData.get("rsuLoginType").equals("API")) {
-                    requestURL.append("?api_key=").append(setupData.get("rsuUsername"));
-                    requestURL.append("&api_secret=").append(setupData.get("rsuPassword"));
-                } else {
-                    requestURL.append("?tmp_key=").append(setupData.get("rsuTempKey"));
-                    requestURL.append("&tmp_secret=").append(setupData.get("rsuTempSecret"));
-                }
-                requestURL.append("&format=json").append("&future_events_only=F&most_recent_events_only=F");
+                requestURL.append("?format=json").append("&future_events_only=F&most_recent_events_only=F");
                 requestURL.append("&race_event_days_id=").append(setupData.get("race_event_days_id"));
                 requestURL.append("&include_questions=T");
 
                 logger.debug("RSU Get Race Request URL: {}", requestURL.toString());
 
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create(requestURL.toString()))
-                        .build();
+                HttpRequest request = rsuGet(requestURL.toString(), RsuCredentials.from(setupData));
 
                 HttpClient client = HttpClient.newHttpClient();
 
@@ -1300,10 +1224,13 @@ public class PPRRRegDownloader extends Application {
 
                 mainConfig.clear();
 
-                // Save the rsu Username/Password to the global prefs
-                userPrefs.setGlobalPrefs("rsuLoginType", setupData.getString("rsuLoginType"));
-                userPrefs.setGlobalPrefs("rsuUsername", setupData.getString("rsuUsername"));
-                userPrefs.setRSUPassword(setupData.getString("rsuPassword"));
+                // Save the RSU API credentials to the global prefs
+                RsuCredentials creds = RsuCredentials.from(setupData);
+                userPrefs.setRSUApiKey(creds.apiKey());
+                userPrefs.setRSUApiSecret(creds.apiSecret());
+                userPrefs.setRSUApiReg(creds.regToken());
+                userPrefs.setRSUApiRegSecret(creds.regSecret());
+                userPrefs.clearLegacyLoginPrefs();
 
                 // Save the PPRRScore Race directory to the global prefs
                 userPrefs.setPPRRScoreDir(new File(setupData.getString("PPRRScoreDir")));
@@ -1337,14 +1264,11 @@ public class PPRRRegDownloader extends Application {
                 //mainConfig.put("event_name_short", setupData.getJSONObject("PPRRScoreFieldList").getString("RacenameShort"));
                 mainConfig.put("RegFile", setupData.getJSONObject("PPRRScoreFieldList").getString("RegFile"));
 
-                // Stash the username and password
-                mainConfig.put("rsuLoginType", setupData.get("rsuLoginType"));
-                mainConfig.put("rsuUsername", setupData.get("rsuUsername"));
-                mainConfig.put("rsuPassword", setupData.get("rsuPassword"));
-                if (!setupData.getString("rsuLoginType").equals("API")) {
-                    mainConfig.put("rsuTempKey", setupData.get("rsuTempKey"));
-                    mainConfig.put("rsuTempSecret", setupData.get("rsuTempSecret"));
-                }
+                // Stash the RSU API credentials
+                mainConfig.put("rsuApiKey", creds.apiKey());
+                mainConfig.put("rsuApiSecret", creds.apiSecret());
+                mainConfig.put("rsuApiReg", creds.regToken());
+                mainConfig.put("rsuApiRegSecret", creds.regSecret());
 
                 logger.debug("Main Config File:  {}", mainConfig.toString(4));
 
