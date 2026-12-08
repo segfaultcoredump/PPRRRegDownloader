@@ -55,6 +55,7 @@ import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
+import javafx.scene.control.Tooltip;
 import javafx.scene.image.Image;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyCodeCombination;
@@ -131,26 +132,96 @@ public class PPRRRegDownloader extends Application {
     // Build an authenticated GET request to the RSU API. The url must already
     // contain a query string (e.g. "...?format=json").
     private static HttpRequest rsuGet(String url, RsuCredentials creds) {
+        // fullURL is what is sent; logURL is the same with secrets masked
         StringBuilder fullURL = new StringBuilder(url);
+        StringBuilder logURL = new StringBuilder(url);
+        String apiKey = URLEncoder.encode(creds.apiKey(), StandardCharsets.UTF_8);
         if (creds.keyType() == RsuKeyType.V2) {
-            fullURL.append("&rsu_api_key=").append(URLEncoder.encode(creds.apiKey(), StandardCharsets.UTF_8));
+            fullURL.append("&rsu_api_key=").append(apiKey);
+            logURL.append("&rsu_api_key=").append(apiKey);
         } else {
-            fullURL.append("&api_key=").append(URLEncoder.encode(creds.apiKey(), StandardCharsets.UTF_8));
+            fullURL.append("&api_key=").append(apiKey);
             fullURL.append("&api_secret=").append(URLEncoder.encode(creds.apiSecret(), StandardCharsets.UTF_8));
+            logURL.append("&api_key=").append(apiKey).append("&api_secret=****");
         }
         if (!creds.regToken().isBlank()) {
-            fullURL.append("&rsu_api_reg=").append(URLEncoder.encode(creds.regToken(), StandardCharsets.UTF_8));
+            String regToken = URLEncoder.encode(creds.regToken(), StandardCharsets.UTF_8);
+            fullURL.append("&rsu_api_reg=").append(regToken);
+            logURL.append("&rsu_api_reg=").append(regToken);
         }
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(fullURL.toString()))
                 .timeout(RSU_REQUEST_TIMEOUT);
+        StringBuilder logHeaders = new StringBuilder();
         if (creds.keyType() == RsuKeyType.V2) {
             builder.header("X-RSU-API-SECRET", creds.apiSecret());
+            logHeaders.append("X-RSU-API-SECRET present (").append(creds.apiSecret().length()).append(" chars), ");
         }
         if (!creds.regSecret().isBlank()) {
             builder.header("X-RSU-API-REG-SECRET", creds.regSecret());
+            logHeaders.append("X-RSU-API-REG-SECRET present (").append(creds.regSecret().length()).append(" chars)");
+        } else {
+            logHeaders.append("X-RSU-API-REG-SECRET absent");
         }
+        logger.debug("RSU request: {}; headers: {}", logURL, logHeaders);
         return builder.build();
+    }
+
+    // Extract RSU's error text from a response body, e.g.
+    // {"error":{"error_code":17,"error_msg":"Invalid API caller credentials."},
+    //  "error_details":[{"error_msg":"API caller identification is invalid."}]}
+    // -> "Invalid API caller credentials. API caller identification is invalid. (RSU error 17)"
+    // Returns null when the body is not an RSU error.
+    static String rsuErrorMessage(String body) {
+        if (body == null || !body.trim().startsWith("{")) {
+            return null;
+        }
+        try {
+            JSONObject json = new JSONObject(body);
+            if (!json.has("error")) {
+                return null;
+            }
+            String message;
+            String code = "";
+            JSONObject error = json.optJSONObject("error");
+            if (error != null) {
+                message = error.optString("error_msg", "").trim();
+                code = error.optString("error_code", "").trim();
+            } else {
+                message = json.optString("error", "").trim();
+            }
+            StringBuilder text = new StringBuilder(message);
+            JSONArray details = json.optJSONArray("error_details");
+            if (details != null) {
+                for (int i = 0; i < details.length(); i++) {
+                    JSONObject detail = details.optJSONObject(i);
+                    String detailMsg = detail == null ? "" : detail.optString("error_msg", "").trim();
+                    if (!detailMsg.isEmpty() && !detailMsg.equals(message)) {
+                        text.append(text.isEmpty() ? "" : " ").append(detailMsg);
+                    }
+                }
+            }
+            if (!code.isEmpty()) {
+                text.append(text.isEmpty() ? "" : " ").append("(RSU error ").append(code).append(")");
+            }
+            return text.isEmpty() ? null : text.toString();
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    // RSU's error text when there is one, otherwise the HTTP status
+    private static String rsuErrorOrStatus(HttpResponse<String> response) {
+        String rsuError = rsuErrorMessage(response.body());
+        return rsuError != null ? rsuError : "HTTP " + response.statusCode();
+    }
+
+    private static void showRsuError(String header, String message) {
+        Alert alert = new Alert(AlertType.ERROR);
+        alert.setTitle("RunSignUp Error");
+        alert.setHeaderText(header);
+        alert.setContentText(message);
+        alert.show();
     }
 
     // One shared client: connection reuse across calls, and no request can hang forever.
@@ -499,7 +570,7 @@ public class PPRRRegDownloader extends Application {
                     rsuURL.append("&page=").append(page).append("&results_per_page=").append(RSU_PAGE_SIZE);
                     rsuURL.append("&include_user_anonymous_flag=T&include_questions=T&include_registration_addons=T&supports_nb=T");
 
-                    logger.debug("Participant request for race_id={} and event_id={}: {}", mainConfig.get("race_id"), event, rsuURL.toString());
+                    logger.debug("Participant request for race_id={}, event_id={}, page {}", mainConfig.get("race_id"), event, page);
 
                     HttpResponse<String> response;
                     try {
@@ -515,7 +586,7 @@ public class PPRRRegDownloader extends Application {
                     String body = response.body().trim();
                     if (response.statusCode() != 200 || !body.startsWith("[")) {
                         logger.error("Error in RSU Participant request (HTTP {}): {} ", response.statusCode(), response.body());
-                        errorMessage = "RunSignUp returned an error while downloading " + div + " (event " + event + "), HTTP " + response.statusCode();
+                        errorMessage = "RunSignUp returned an error while downloading " + div + " (event " + event + "): " + rsuErrorOrStatus(response);
                         break events;
                     }
 
@@ -869,9 +940,17 @@ public class PPRRRegDownloader extends Application {
                 .or(rsuApiSecretTextField.textProperty().isEmpty())
                 .or(validating));
         Label loginSuccessLabel = new Label("Unchecked");
-        Pane loginSpring = new Pane();
-        HBox.setHgrow(loginSpring, Priority.ALWAYS);
-        HBox validateHBox = new HBox(loginSuccessLabel, loginSpring, validateButton);
+        // RSU error messages can be long: wrap them, and show the full text on hover
+        loginSuccessLabel.setWrapText(true);
+        loginSuccessLabel.setMaxWidth(Double.MAX_VALUE);
+        loginSuccessLabel.setMinHeight(Label.USE_PREF_SIZE);
+        HBox.setHgrow(loginSuccessLabel, Priority.ALWAYS);
+        Tooltip loginStatusTooltip = new Tooltip();
+        loginStatusTooltip.setWrapText(true);
+        loginStatusTooltip.setMaxWidth(400);
+        loginStatusTooltip.textProperty().bind(loginSuccessLabel.textProperty());
+        loginSuccessLabel.setTooltip(loginStatusTooltip);
+        HBox validateHBox = new HBox(loginSuccessLabel, validateButton);
         validateHBox.setSpacing(4);
         validateHBox.setAlignment(Pos.CENTER_LEFT);
         page2Grid.add(validateHBox, 1, row++);
@@ -911,7 +990,11 @@ public class PPRRRegDownloader extends Application {
             requestURL.append("&start_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
             requestURL.append("&end_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
 
-            logger.debug("RSU Get Races Request URL: {}", requestURL.toString());
+            // 0b: a half-filled API caller registration can never validate
+            if (creds.regToken().isEmpty() != creds.regSecret().isEmpty()) {
+                loginSuccessLabel.setText("Enter both the API Caller Reg Token and Secret (or leave both blank)");
+                return;
+            }
 
             HttpRequest request = rsuGet(requestURL.toString(), creds);
             String eventDateKey = setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate");
@@ -938,11 +1021,13 @@ public class PPRRRegDownloader extends Application {
                             }
                         } else {
                             logger.error("Error in RSU Login: {} ", response.body());
-                            status = "Invalid API Credentials";
+                            String rsuError = rsuErrorMessage(response.body());
+                            status = rsuError != null ? "RSU: " + rsuError : "Invalid API Credentials";
                         }
                     } else {
                         logger.error("Error in RSU Login: {} ", response.body());
-                        status = "Invalid API Credentials (HTTP " + response.statusCode() + ")";
+                        String rsuError = rsuErrorMessage(response.body());
+                        status = rsuError != null ? "RSU: " + rsuError : "Invalid API Credentials (HTTP " + response.statusCode() + ")";
                     }
                 } catch (Exception ex) {
                     logger.error("Exception in HttpClient response: ", ex);
@@ -1071,7 +1156,6 @@ public class PPRRRegDownloader extends Application {
                     requestURL.append("&start_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
                     requestURL.append("&end_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
 
-                    logger.debug("RSU Get Races Request URL: {}", requestURL.toString());
 
                     HttpRequest request = rsuGet(requestURL.toString(), RsuCredentials.from(setupData));
 
@@ -1086,12 +1170,15 @@ public class PPRRRegDownloader extends Application {
                                 racesCache.set(new CachedResponse(eventDateKey, fetched));
                             } else {
                                 logger.error("Error in RSU Get Races: {} ", response.body());
+                                showRsuError("Unable to get the list of races", rsuErrorOrStatus(response));
                             }
                         } else {
                             logger.error("Error in RSU Get Races: {} ", response.body());
+                            showRsuError("Unable to get the list of races", rsuErrorOrStatus(response));
                         }
                     } catch (Exception ex) {
                         logger.error("Exception in HttpClient response: ", ex);
+                        showRsuError("Unable to get the list of races", ex.toString());
                     }
                 } else {
                     logger.debug("Using cached RSU race list for {}", eventDateKey);
@@ -1218,8 +1305,6 @@ public class PPRRRegDownloader extends Application {
                 requestURL.append("&race_event_days_id=").append(setupData.get("race_event_days_id"));
                 requestURL.append("&include_questions=T");
 
-                logger.debug("RSU Get Race Request URL: {}", requestURL.toString());
-
                 String raceKey = setupData.get("race_id") + "/" + setupData.get("race_event_days_id");
                 CachedResponse cached = raceDetailsCache.get();
                 JSONObject cachedRace = (cached != null && cached.key().equals(raceKey)) ? cached.json() : null;
@@ -1235,6 +1320,7 @@ public class PPRRRegDownloader extends Application {
                         logger.debug("RSU Response: {} ", response.body());
                         if (response.statusCode() != 200) {
                             logger.error("Error in RSU Get Race: {} ", response.body());
+                            showRsuError("Unable to get the race details", rsuErrorOrStatus(response));
                             return;
                         }
                         rsuResponse = new JSONObject(response.body());
@@ -1277,9 +1363,12 @@ public class PPRRRegDownloader extends Application {
                         }
                     } else {
                         logger.error("Error in RSU Get Race: {} ", rsuResponse.toString());
+                        String rsuError = rsuErrorMessage(rsuResponse.toString());
+                        showRsuError("Unable to get the race details", rsuError != null ? rsuError : "Unexpected response from RunSignUp");
                     }
                 } catch (Exception ex) {
                     logger.error("Exception in HttpClient response: ", ex);
+                    showRsuError("Unable to get the race details", ex.toString());
                 }
             }
 
