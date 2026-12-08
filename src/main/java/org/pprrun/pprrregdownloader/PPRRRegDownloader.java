@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -20,6 +21,8 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import javafx.application.Application;
@@ -138,7 +141,9 @@ public class PPRRRegDownloader extends Application {
         if (!creds.regToken().isBlank()) {
             fullURL.append("&rsu_api_reg=").append(URLEncoder.encode(creds.regToken(), StandardCharsets.UTF_8));
         }
-        HttpRequest.Builder builder = HttpRequest.newBuilder().uri(URI.create(fullURL.toString()));
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+                .uri(URI.create(fullURL.toString()))
+                .timeout(RSU_REQUEST_TIMEOUT);
         if (creds.keyType() == RsuKeyType.V2) {
             builder.header("X-RSU-API-SECRET", creds.apiSecret());
         }
@@ -147,6 +152,55 @@ public class PPRRRegDownloader extends Application {
         }
         return builder.build();
     }
+
+    // One shared client: connection reuse across calls, and no request can hang forever.
+    // RSU's API contract allows at most 2 concurrent calls; this app makes at most one.
+    private static final Duration RSU_REQUEST_TIMEOUT = Duration.ofSeconds(90);
+    private static final HttpClient RSU_HTTP = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(15))
+            .build();
+
+    // Participants are fetched this many at a time; a full page means there may be more.
+    private static final int RSU_PAGE_SIZE = 1000;
+
+    // Send an RSU request with a bounded retry: up to 3 attempts, retrying only
+    // network errors/timeouts, HTTP 429 and 5xx. Anything else (e.g. a 4xx auth
+    // error) is returned immediately since retrying would not help.
+    private static HttpResponse<String> rsuSend(HttpRequest request) throws IOException, InterruptedException {
+        final int maxAttempts = 3;
+        final long[] backoffSeconds = {2, 5};
+        for (int attempt = 1;; attempt++) {
+            long waitSeconds = backoffSeconds[Math.min(attempt - 1, backoffSeconds.length - 1)];
+            try {
+                HttpResponse<String> response = RSU_HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+                int status = response.statusCode();
+                if ((status != 429 && status < 500) || attempt >= maxAttempts) {
+                    return response;
+                }
+                if (status == 429) {
+                    try {
+                        waitSeconds = Math.min(30, Math.max(waitSeconds,
+                                response.headers().firstValueAsLong("Retry-After").orElse(waitSeconds)));
+                    } catch (NumberFormatException ex) {
+                        // Retry-After given as an HTTP date; keep the default backoff
+                    }
+                }
+                logger.warn("RSU returned HTTP {} (attempt {} of {}), retrying in {}s", status, attempt, maxAttempts, waitSeconds);
+            } catch (IOException ex) {
+                if (attempt >= maxAttempts) {
+                    throw ex;
+                }
+                logger.warn("RSU request failed (attempt {} of {}), retrying in {}s: {}", attempt, maxAttempts, waitSeconds, ex.toString());
+            }
+            Thread.sleep(waitSeconds * 1000);
+        }
+    }
+
+    // Only one registration download may run at a time. Starting a new one
+    // bumps the generation, which stops the older thread and drops its results.
+    private static final AtomicInteger downloadGeneration = new AtomicInteger();
+    private static final AtomicReference<Thread> downloadThread = new AtomicReference<>();
+    private static final BooleanProperty downloading = new SimpleBooleanProperty(false);
 
     private static final StringProperty eventName = new SimpleStringProperty("TBD");
     private static final StringProperty eventDate = new SimpleStringProperty("TBD");
@@ -242,6 +296,8 @@ public class PPRRRegDownloader extends Application {
         refreshButton.setOnAction(event -> downloadReg());
         Button saveButton = new Button("Save to AllReg");
         saveButton.setOnAction(event -> saveRegToFile());
+        refreshButton.disableProperty().bind(downloading);
+        saveButton.disableProperty().bind(downloading);
 
         Pane spring2 = new Pane();
         HBox.setHgrow(spring2, Priority.ALWAYS);
@@ -401,151 +457,192 @@ public class PPRRRegDownloader extends Application {
     }
 
     private void downloadReg() {
+        // A newer download supersedes (and stops) any download still running
+        final int generation = downloadGeneration.incrementAndGet();
+        Thread previous = downloadThread.get();
+        if (previous != null) {
+            previous.interrupt();
+        }
+
         // clear existing registrations
         registrationList.clear();
+        downloading.set(true);
 
         // background thread time
-        Thread.ofVirtual().start(() -> {
+        Thread worker = Thread.ofVirtual().unstarted(() -> {
             Map<String, Object> fieldlistMap = mainConfig.getJSONObject("fieldlist_mapping").toMap();
+            JSONObject eventMapping = mainConfig.getJSONObject("event_mapping");
+            RsuCredentials creds = RsuCredentials.from(mainConfig);
+            String errorMessage = null;
+            int total = 0;
 
-            // for each race / event map entry, snag the participants
-            // Registrations
-            // For each Event_ID that is not set to "IGNORE", download the participants
-            mainConfig.getJSONObject("event_mapping").keySet().forEach(event -> {
-                if (!mainConfig.getJSONObject("event_mapping").getString(event).equalsIgnoreCase("IGNORE")) {
-                    Integer regReturned = 0;
-                    Integer page = 1;
-                    String div = mainConfig.getJSONObject("event_mapping").getString(event);
-                    logger.info("Getting registrations for {} division (event_id {})", div, event);
-                    try {
-                        do {
-
-                            StringBuilder rsuURL = new StringBuilder();
-                            rsuURL.append(RSU_API_BASE).append("/race/").append(mainConfig.get("race_id"));
-                            rsuURL.append("/participants?format=json&event_id=").append(event);
-                            rsuURL.append("&page=").append(page.toString()).append("&results_per_page=1000");
-                            rsuURL.append("&include_user_anonymous_flag=T&include_questions=T&include_registration_addons=T&supports_nb=T");
-
-                            logger.debug("Participant request for race_id={} and event_id={}: {}", mainConfig.get("race_id"), event, rsuURL.toString());
-                            HttpRequest request = rsuGet(rsuURL.toString(), RsuCredentials.from(mainConfig));
-
-                            HttpClient client = HttpClient.newHttpClient();
-
-                            try {
-                                HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-
-                                if (response.statusCode() == 200) {
-
-                                    if (response.body().startsWith("[{")) { // We have a json array....
-                                        try {
-                                            JSONArray results = new JSONArray(response.body()).getJSONObject(0).getJSONArray("participants");
-                                            //logger.debug(results.toString(4));
-
-                                            regReturned = results.length();
-                                            for (int j = 0; j < results.length(); j++) {
-                                                JSONObject rsuReg = results.getJSONObject(j);
-
-                                                // Create a search string of bib, first, and last name
-                                                String searchString = rsuReg.optString("bib_num") + " "
-                                                        + rsuReg.getJSONObject("user").optString("first_name") + " "
-                                                        + rsuReg.getJSONObject("user").optString("last_name");
-                                                Registration r = new Registration(new HashMap(), StringUtils.stripAccents(searchString.toLowerCase()));
-
-                                                // Stash the division
-                                                r.fieldlist.put("Div", div);
-
-                                                // Basic RSU Attributes
-                                                // ("First_Name", "Middle_Name", "Last_Name"));
-                                                // ("Gender", "Age", "DOB", "Bib"));
-                                                // ("City", "State", "Country"));
-                                                // ("EMail", "Giveaway", "isAnonymous", "Team_Name"));
-                                                //
-                                                // Everything else is a question prompt text
-                                                fieldlistMap.keySet().forEach(k -> {
-                                                    if (fieldlistMap.get(k) instanceof String source) {
-                                                        switch (source) {
-                                                            case "First_Name" ->
-                                                                r.fieldlist.put(k, titleCase(rsuReg.getJSONObject("user").optString("first_name")));
-                                                            case "Middle_Name" ->
-                                                                r.fieldlist.put(k, titleCase(rsuReg.getJSONObject("user").optString("middle_name")));
-                                                            case "Last_Name" ->
-                                                                r.fieldlist.put(k, titleCase(rsuReg.getJSONObject("user").optString("last_name")));
-                                                            case "EMail" ->
-                                                                r.fieldlist.put(k, rsuReg.getJSONObject("user").optString("email"));
-                                                            case "Bib" ->
-                                                                r.fieldlist.put(k, rsuReg.optString("bib_num"));
-                                                            case "Age" ->
-                                                                r.fieldlist.put(k, rsuReg.optString("age"));
-                                                            case "Date_of_Birth" ->
-                                                                r.fieldlist.put(k, fixDOB(rsuReg.getJSONObject("user").optString("dob")));
-                                                            case "Gender" ->
-                                                                r.fieldlist.put(k, fixGender(rsuReg.getJSONObject("user").optString("gender")));
-                                                            case "City" ->
-                                                                r.fieldlist.put(k, titleCase(normalizeCities(rsuReg.getJSONObject("user").getJSONObject("address").optString("city"))));
-                                                            case "State" ->
-                                                                r.fieldlist.put(k, rsuReg.getJSONObject("user").getJSONObject("address").optString("state"));
-                                                            case "Country" ->
-                                                                r.fieldlist.put(k, rsuReg.getJSONObject("user").getJSONObject("address").optString("country_code"));
-                                                            case "Giveaway" ->
-                                                                r.fieldlist.put(k, rsuReg.optString("giveaway"));
-                                                            case "Team_Name" ->
-                                                                r.fieldlist.put(k, rsuReg.optString("team_name"));
-                                                            case "isAnonymous" ->
-                                                                r.fieldlist.put(k, "F".equals(rsuReg.getJSONObject("user").optString("is_anonymous")) ? "No" : "Yes");
-                                                            case "Registration_ID" ->
-                                                                r.fieldlist.put(k, rsuReg.optString("registration_id"));
-                                                            case "BLANK" -> {
-                                                            }
-                                                            default -> {
-                                                                logger.debug("Question lookup for question ID {}", source);
-                                                                if (rsuReg.has("question_responses")) {
-                                                                    JSONArray responses = rsuReg.getJSONArray("question_responses");
-                                                                    responses.forEach(qr -> {
-                                                                        if (qr instanceof JSONObject q) {
-                                                                            logger.debug("The response is a JSONObject...");
-                                                                            if (source.equals(q.optString("question_text"))) {
-                                                                                logger.debug("We have a matching question");
-                                                                                r.fieldlist.put(k, q.optString("response"));
-                                                                            }
-                                                                        }
-                                                                    });
-                                                                }
-                                                                //}
-                                                            }
-                                                        }
-                                                    }
-                                                });
-
-                                                Platform.runLater(() -> {
-                                                    registrationList.add(r);
-                                                });
-                                            }
-                                            logger.debug("Found " + results.length() + " registrations\n\n");
-                                        } catch (org.json.JSONException exJ) {
-                                            regReturned = 0;
-                                        }
-                                        page++;
-                                    } else {
-                                        // API keys can't be refreshed, so a retry would just fail again
-                                        logger.error("Error in RSU Participant request: {} ", response.body());
-                                        regReturned = 0;
-                                    }
-                                } else {
-                                    logger.error("Error in RSU response: {} ", response.body());
-                                    regReturned = 0;
-                                }
-                            } catch (Exception ex) {
-                                logger.error("Exception in HttpClient response: ", ex);
-                            }
-                        } while (regReturned >= 1000);
-                    } catch (Exception ex) {
-                        logger.debug("RSU sync Exception: " + ex.getMessage());
+            // For each Event_ID that is not set to "IGNORE", download the participants.
+            // Any failure (after rsuSend's retries) stops the whole download so that
+            // a partial list is never mistaken for a complete one.
+            events:
+            for (String event : eventMapping.keySet()) {
+                String div = eventMapping.getString(event);
+                if (div.equalsIgnoreCase("IGNORE")) {
+                    continue;
+                }
+                logger.info("Getting registrations for {} division (event_id {})", div, event);
+                int page = 1;
+                int regReturned;
+                do {
+                    if (generation != downloadGeneration.get()) {
+                        return; // superseded by a newer download
                     }
+
+                    StringBuilder rsuURL = new StringBuilder();
+                    rsuURL.append(RSU_API_BASE).append("/race/").append(mainConfig.get("race_id"));
+                    rsuURL.append("/participants?format=json&event_id=").append(event);
+                    rsuURL.append("&page=").append(page).append("&results_per_page=").append(RSU_PAGE_SIZE);
+                    rsuURL.append("&include_user_anonymous_flag=T&include_questions=T&include_registration_addons=T&supports_nb=T");
+
+                    logger.debug("Participant request for race_id={} and event_id={}: {}", mainConfig.get("race_id"), event, rsuURL.toString());
+
+                    HttpResponse<String> response;
+                    try {
+                        response = rsuSend(rsuGet(rsuURL.toString(), creds));
+                    } catch (InterruptedException ex) {
+                        return; // superseded by a newer download
+                    } catch (IOException ex) {
+                        logger.error("Exception in RSU Participant request: ", ex);
+                        errorMessage = "Unable to reach RunSignUp while downloading " + div + " (event " + event + "): " + ex.getMessage();
+                        break events;
+                    }
+
+                    String body = response.body().trim();
+                    if (response.statusCode() != 200 || !body.startsWith("[")) {
+                        logger.error("Error in RSU Participant request (HTTP {}): {} ", response.statusCode(), response.body());
+                        errorMessage = "RunSignUp returned an error while downloading " + div + " (event " + event + "), HTTP " + response.statusCode();
+                        break events;
+                    }
+
+                    List<Registration> pageRegs = new ArrayList<>();
+                    try {
+                        JSONArray eventsArray = new JSONArray(body);
+                        JSONArray results = eventsArray.isEmpty() ? new JSONArray()
+                                : eventsArray.getJSONObject(0).optJSONArray("participants");
+                        if (results == null) {
+                            results = new JSONArray();
+                        }
+                        for (int j = 0; j < results.length(); j++) {
+                            pageRegs.add(toRegistration(results.getJSONObject(j), div, fieldlistMap));
+                        }
+                        regReturned = results.length();
+                    } catch (RuntimeException ex) {
+                        logger.error("Unable to parse RSU Participant response: ", ex);
+                        errorMessage = "Unable to read the RunSignUp response for " + div + " (event " + event + "): " + ex.getMessage();
+                        break events;
+                    }
+
+                    logger.debug("Found {} registrations", regReturned);
+                    total += pageRegs.size();
+                    Platform.runLater(() -> {
+                        if (generation == downloadGeneration.get()) {
+                            registrationList.addAll(pageRegs);
+                        }
+                    });
+                    page++;
+                } while (regReturned >= RSU_PAGE_SIZE);
+            }
+
+            final String error = errorMessage;
+            final int count = total;
+            Platform.runLater(() -> {
+                if (generation != downloadGeneration.get()) {
+                    return; // a newer download owns the UI state now
+                }
+                downloading.set(false);
+                if (error != null) {
+                    Alert alert = new Alert(AlertType.ERROR);
+                    alert.setTitle("Download Incomplete");
+                    alert.setHeaderText("The registration download did not finish");
+                    alert.setContentText(error + "\n\nThe list is incomplete. Do not save to AllReg until a refresh succeeds.");
+                    alert.show();
+                } else {
+                    logger.info("Downloaded {} registrations", count);
                 }
             });
-            Platform.runLater(() -> {
-            });
         });
+        downloadThread.set(worker);
+        worker.start();
+    }
+
+    // Map one RSU participant to a Registration using the fieldlist mapping.
+    // Built-in attribute names are handled in the switch; anything else is
+    // treated as a question text and matched against question_responses.
+    private Registration toRegistration(JSONObject rsuReg, String div, Map<String, Object> fieldlistMap) {
+        JSONObject user = rsuReg.optJSONObject("user");
+        if (user == null) {
+            user = new JSONObject();
+        }
+        JSONObject address = user.optJSONObject("address");
+        if (address == null) {
+            address = new JSONObject();
+        }
+
+        // Create a search string of bib, first, and last name
+        String searchString = rsuReg.optString("bib_num") + " "
+                + user.optString("first_name") + " "
+                + user.optString("last_name");
+        Registration r = new Registration(new HashMap<>(), StringUtils.stripAccents(searchString.toLowerCase()));
+
+        // Stash the division
+        r.fieldlist.put("Div", div);
+
+        for (String k : fieldlistMap.keySet()) {
+            if (fieldlistMap.get(k) instanceof String source) {
+                switch (source) {
+                    case "First_Name" ->
+                        r.fieldlist.put(k, titleCase(user.optString("first_name")));
+                    case "Middle_Name" ->
+                        r.fieldlist.put(k, titleCase(user.optString("middle_name")));
+                    case "Last_Name" ->
+                        r.fieldlist.put(k, titleCase(user.optString("last_name")));
+                    case "EMail" ->
+                        r.fieldlist.put(k, user.optString("email"));
+                    case "Bib" ->
+                        r.fieldlist.put(k, rsuReg.optString("bib_num"));
+                    case "Age" ->
+                        r.fieldlist.put(k, rsuReg.optString("age"));
+                    case "Date_of_Birth" ->
+                        r.fieldlist.put(k, fixDOB(user.optString("dob")));
+                    case "Gender" ->
+                        r.fieldlist.put(k, fixGender(user.optString("gender")));
+                    case "City" ->
+                        r.fieldlist.put(k, titleCase(normalizeCities(address.optString("city"))));
+                    case "State" ->
+                        r.fieldlist.put(k, address.optString("state"));
+                    case "Country" ->
+                        r.fieldlist.put(k, address.optString("country_code"));
+                    case "Giveaway" ->
+                        r.fieldlist.put(k, rsuReg.optString("giveaway"));
+                    case "Team_Name" ->
+                        r.fieldlist.put(k, rsuReg.optString("team_name"));
+                    case "isAnonymous" ->
+                        r.fieldlist.put(k, "F".equals(user.optString("is_anonymous")) ? "No" : "Yes");
+                    case "Registration_ID" ->
+                        r.fieldlist.put(k, rsuReg.optString("registration_id"));
+                    case "BLANK" -> {
+                    }
+                    default -> {
+                        logger.debug("Question lookup for question ID {}", source);
+                        JSONArray responses = rsuReg.optJSONArray("question_responses");
+                        if (responses != null) {
+                            responses.forEach(qr -> {
+                                if (qr instanceof JSONObject q && source.equals(q.optString("question_text"))) {
+                                    logger.debug("We have a matching question");
+                                    r.fieldlist.put(k, q.optString("response"));
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        return r;
     }
 
     private void showSetupWizard() {
@@ -713,7 +810,18 @@ public class PPRRRegDownloader extends Application {
         // API key/secret plus the API Caller Registration token/secret
         // Validate by fetching the races on the event date
         BooleanProperty pane2OkayToGo = new SimpleBooleanProperty(false);
+        BooleanProperty validating = new SimpleBooleanProperty(false);
         row = 0;
+
+        // RSU responses reused across wizard pages so Back/Next does not
+        // re-fetch unchanged data. The key records what the response is for.
+        record CachedResponse(String key, JSONObject json) {
+
+        }
+        // /races for the event date: filled by Validate, reused by page 3
+        AtomicReference<CachedResponse> racesCache = new AtomicReference<>();
+        // /race/{id} for the selected race and event day: used by page 4
+        AtomicReference<CachedResponse> raceDetailsCache = new AtomicReference<>();
 
         GridPane page2Grid = new GridPane();
         page2Grid.setVgap(10);
@@ -757,8 +865,9 @@ public class PPRRRegDownloader extends Application {
 
         page2Grid.add(new Label("Status:"), 0, row);
         Button validateButton = new Button("Validate");
-        validateButton.disableProperty().bind(
-                rsuApiKeyTextField.textProperty().isEmpty().or(rsuApiSecretTextField.textProperty().isEmpty()));
+        validateButton.disableProperty().bind(rsuApiKeyTextField.textProperty().isEmpty()
+                .or(rsuApiSecretTextField.textProperty().isEmpty())
+                .or(validating));
         Label loginSuccessLabel = new Label("Unchecked");
         Pane loginSpring = new Pane();
         HBox.setHgrow(loginSpring, Priority.ALWAYS);
@@ -772,10 +881,12 @@ public class PPRRRegDownloader extends Application {
                 -> tf.textProperty().addListener((observable, oldValue, newValue) -> {
                     pane2OkayToGo.setValue(false);
                     loginSuccessLabel.setText("Unchecked");
+                    racesCache.set(null);
                 }));
         rsuApiKeyTypeComboBox.valueProperty().addListener((observable, oldValue, newValue) -> {
             pane2OkayToGo.setValue(false);
             loginSuccessLabel.setText("Unchecked");
+            racesCache.set(null);
         });
 
         validateButton.setOnAction((event) -> {
@@ -803,40 +914,69 @@ public class PPRRRegDownloader extends Application {
             logger.debug("RSU Get Races Request URL: {}", requestURL.toString());
 
             HttpRequest request = rsuGet(requestURL.toString(), creds);
+            String eventDateKey = setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate");
 
-            HttpClient client = HttpClient.newHttpClient();
+            // Run the request off the FX thread; the button stays disabled until it finishes
+            validating.set(true);
+            loginSuccessLabel.setText("Checking...");
+            Thread.ofVirtual().start(() -> {
+                String status;
+                JSONObject races = null;
+                try {
+                    HttpResponse<String> response = RSU_HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+                    logger.debug("RSU Response: {} ", response.body());
 
-            try {
-                HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-                logger.debug("RSU Response: {} ", response.body());
-
-                if (response.statusCode() == 200) {
-                    JSONObject rsuResponse = new JSONObject(response.body());
-                    if (rsuResponse.has("races")) {
-                        int responseSize = rsuResponse.getJSONArray("races").length();
-                        if (responseSize > 0 && responseSize < 50) {
-                            pane2OkayToGo.setValue(true);
-                            loginSuccessLabel.setText("Valid");
-                            setupData.put("rsuApiKeyType", creds.keyType().name());
-                            setupData.put("rsuApiKey", creds.apiKey());
-                            setupData.put("rsuApiSecret", creds.apiSecret());
-                            setupData.put("rsuApiReg", creds.regToken());
-                            setupData.put("rsuApiRegSecret", creds.regSecret());
+                    if (response.statusCode() == 200) {
+                        JSONObject rsuResponse = new JSONObject(response.body());
+                        if (rsuResponse.has("races")) {
+                            int responseSize = rsuResponse.getJSONArray("races").length();
+                            if (responseSize > 0 && responseSize < 50) {
+                                races = rsuResponse;
+                                status = "Valid";
+                            } else {
+                                status = "Invalid API Key / Secret";
+                            }
                         } else {
-                            loginSuccessLabel.setText("Invalid API Key / Secret");
+                            logger.error("Error in RSU Login: {} ", response.body());
+                            status = "Invalid API Credentials";
                         }
                     } else {
                         logger.error("Error in RSU Login: {} ", response.body());
-                        loginSuccessLabel.setText("Invalid API Credentials");
+                        status = "Invalid API Credentials (HTTP " + response.statusCode() + ")";
                     }
-                } else {
-                    logger.error("Error in RSU Login: {} ", response.body());
-                    loginSuccessLabel.setText("Invalid API Credentials (HTTP " + response.statusCode() + ")");
+                } catch (Exception ex) {
+                    logger.error("Exception in HttpClient response: ", ex);
+                    status = "Error in RSU Request";
                 }
-            } catch (Exception ex) {
-                logger.error("Exception in HttpClient response: ", ex);
-                loginSuccessLabel.setText("Error in RSU Request");
-            }
+
+                final String result = status;
+                final JSONObject validRaces = races;
+                Platform.runLater(() -> {
+                    validating.set(false);
+                    // Ignore the result if the fields were edited while the request ran
+                    RsuCredentials current = new RsuCredentials(
+                            rsuApiKeyTypeComboBox.getValue(),
+                            rsuApiKeyTextField.getText().trim(),
+                            rsuApiSecretTextField.getText().trim(),
+                            rsuApiRegTextField.getText().trim(),
+                            rsuApiRegSecretTextField.getText().trim());
+                    if (!creds.equals(current)) {
+                        loginSuccessLabel.setText("Unchecked");
+                        return;
+                    }
+                    loginSuccessLabel.setText(result);
+                    if (validRaces != null) {
+                        pane2OkayToGo.setValue(true);
+                        setupData.put("rsuApiKeyType", creds.keyType().name());
+                        setupData.put("rsuApiKey", creds.apiKey());
+                        setupData.put("rsuApiSecret", creds.apiSecret());
+                        setupData.put("rsuApiReg", creds.regToken());
+                        setupData.put("rsuApiRegSecret", creds.regSecret());
+                        // Page 3 needs this exact list; no need to ask RSU twice
+                        racesCache.set(new CachedResponse(eventDateKey, validRaces));
+                    }
+                });
+            });
 
         });
 
@@ -915,55 +1055,66 @@ public class PPRRRegDownloader extends Application {
 
                 raceList.clear();
 
-                // get the list of from RSU
-                // https://api.runsignup.com/Rest/races?format=json&include_event_days=T
-                // &page=1&results_per_page=50&sort=name+ASC
-                // &start_date=2024-05-27&end_date=2024-05-27 (+ credentials via rsuGet)
-                StringBuilder requestURL = new StringBuilder();
-                requestURL.append(RSU_API_BASE).append("/races");
-                requestURL.append("?format=json").append("&include_event_days=T");
-                requestURL.append("&page=1&results_per_page=50&sort=name+ASC");
-                requestURL.append("&start_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
-                requestURL.append("&end_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
+                String eventDateKey = setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate");
+                CachedResponse cached = racesCache.get();
+                JSONObject rsuResponse = (cached != null && cached.key().equals(eventDateKey)) ? cached.json() : null;
 
-                logger.debug("RSU Get Races Request URL: {}", requestURL.toString());
+                if (rsuResponse == null) {
+                    // get the list of from RSU
+                    // https://api.runsignup.com/Rest/races?format=json&include_event_days=T
+                    // &page=1&results_per_page=50&sort=name+ASC
+                    // &start_date=2024-05-27&end_date=2024-05-27 (+ credentials via rsuGet)
+                    StringBuilder requestURL = new StringBuilder();
+                    requestURL.append(RSU_API_BASE).append("/races");
+                    requestURL.append("?format=json").append("&include_event_days=T");
+                    requestURL.append("&page=1&results_per_page=50&sort=name+ASC");
+                    requestURL.append("&start_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
+                    requestURL.append("&end_date=").append(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"));
 
-                HttpRequest request = rsuGet(requestURL.toString(), RsuCredentials.from(setupData));
+                    logger.debug("RSU Get Races Request URL: {}", requestURL.toString());
 
-                HttpClient client = HttpClient.newHttpClient();
+                    HttpRequest request = rsuGet(requestURL.toString(), RsuCredentials.from(setupData));
 
-                try {
-                    HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-                    logger.debug("RSU Response: {} ", response.body());
+                    try {
+                        HttpResponse<String> response = RSU_HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+                        logger.debug("RSU Response: {} ", response.body());
 
-                    if (response.statusCode() == 200) {
-                        JSONObject rsuResponse = new JSONObject(response.body());
-                        if (rsuResponse.has("races")) {
-                            rsuResponse.getJSONArray("races").forEach((r) -> {
-                                if (r instanceof JSONObject rObj) {
-                                    JSONObject race = rObj.getJSONObject("race"); // FFS
-                                    races raceRecord = new races(URLDecoder.decode(race.getString("name"), StandardCharsets.UTF_8), race.getInt("race_id"), race);
-                                    logger.debug("Found Race: {} ({})", URLDecoder.decode(race.getString("name"), StandardCharsets.UTF_8), race.getInt("race_id"));
-                                    raceList.add(raceRecord);
-                                }
-                            });
-
-                            if (setupData.has("race_id")) {
-                                Integer raceID = setupData.getInt("race_id");
-                                raceList.forEach(r -> {
-                                    if (raceID.equals(r.raceID)) {
-                                        raceListView.getSelectionModel().select(r);
-                                    }
-                                });
+                        if (response.statusCode() == 200) {
+                            JSONObject fetched = new JSONObject(response.body());
+                            if (fetched.has("races")) {
+                                rsuResponse = fetched;
+                                racesCache.set(new CachedResponse(eventDateKey, fetched));
+                            } else {
+                                logger.error("Error in RSU Get Races: {} ", response.body());
                             }
                         } else {
-                            logger.error("Error in RSU Login: {} ", response.body());
+                            logger.error("Error in RSU Get Races: {} ", response.body());
                         }
-                    } else {
-                        logger.error("Error in RSU Login: {} ", response.body());
+                    } catch (Exception ex) {
+                        logger.error("Exception in HttpClient response: ", ex);
                     }
-                } catch (Exception ex) {
-                    logger.error("Exception in HttpClient response: ", ex);
+                } else {
+                    logger.debug("Using cached RSU race list for {}", eventDateKey);
+                }
+
+                if (rsuResponse != null) {
+                    rsuResponse.getJSONArray("races").forEach((r) -> {
+                        if (r instanceof JSONObject rObj) {
+                            JSONObject race = rObj.getJSONObject("race"); // FFS
+                            races raceRecord = new races(URLDecoder.decode(race.getString("name"), StandardCharsets.UTF_8), race.getInt("race_id"), race);
+                            logger.debug("Found Race: {} ({})", URLDecoder.decode(race.getString("name"), StandardCharsets.UTF_8), race.getInt("race_id"));
+                            raceList.add(raceRecord);
+                        }
+                    });
+
+                    if (setupData.has("race_id")) {
+                        Integer raceID = setupData.getInt("race_id");
+                        raceList.forEach(r -> {
+                            if (raceID.equals(r.raceID)) {
+                                raceListView.getSelectionModel().select(r);
+                            }
+                        });
+                    }
                 }
             }
 
@@ -1069,56 +1220,63 @@ public class PPRRRegDownloader extends Application {
 
                 logger.debug("RSU Get Race Request URL: {}", requestURL.toString());
 
-                HttpRequest request = rsuGet(requestURL.toString(), RsuCredentials.from(setupData));
-
-                HttpClient client = HttpClient.newHttpClient();
+                String raceKey = setupData.get("race_id") + "/" + setupData.get("race_event_days_id");
+                CachedResponse cached = raceDetailsCache.get();
+                JSONObject cachedRace = (cached != null && cached.key().equals(raceKey)) ? cached.json() : null;
 
                 try {
-                    HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-                    logger.debug("RSU Response: {} ", response.body());
+                    JSONObject rsuResponse;
+                    if (cachedRace != null) {
+                        logger.debug("Using cached RSU race details for {}", raceKey);
+                        rsuResponse = cachedRace;
+                    } else {
+                        HttpRequest request = rsuGet(requestURL.toString(), RsuCredentials.from(setupData));
+                        HttpResponse<String> response = RSU_HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+                        logger.debug("RSU Response: {} ", response.body());
+                        if (response.statusCode() != 200) {
+                            logger.error("Error in RSU Get Race: {} ", response.body());
+                            return;
+                        }
+                        rsuResponse = new JSONObject(response.body());
+                    }
+                    if (rsuResponse.has("race")) {
+                        raceDetailsCache.set(new CachedResponse(raceKey, rsuResponse));
 
-                    if (response.statusCode() == 200) {
-                        JSONObject rsuResponse = new JSONObject(response.body());
-                        if (rsuResponse.has("race")) {
+                        // Get the events
+                        LocalDate raceDate = LocalDate.parse(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"), DateTimeFormatter.ofPattern("yyyy-M-d"));
+                        rsuResponse.getJSONObject("race").getJSONArray("events").forEach((r) -> {
+                            if (r instanceof JSONObject event) {
+                                LocalDate eventStart = LocalDate.parse(event.getString("start_time").replaceAll(" ..:..", ""), DateTimeFormatter.ofPattern("M/d/yyyy"));
+                                // The end_time is optional and thus can be null. So it will default to the start_date. 
+                                LocalDate eventEnd = eventStart;
+                                if (! event.isNull("end_time")) eventEnd = LocalDate.parse(event.getString("end_time").replaceAll(" ..:..", ""), DateTimeFormatter.ofPattern("M/d/yyyy"));
+                                if (eventStart.compareTo(raceDate) <= 0 && eventEnd.compareTo(raceDate) >= 0) {
+                                    event eventRecord = new event(URLDecoder.decode(event.getString("name"), StandardCharsets.UTF_8), event.getInt("event_id"), new SimpleStringProperty("IGNORE"));
 
-                            // Get the events
-                            LocalDate raceDate = LocalDate.parse(setupData.getJSONObject("PPRRScoreFieldList").getString("EventDate"), DateTimeFormatter.ofPattern("yyyy-M-d"));
-                            rsuResponse.getJSONObject("race").getJSONArray("events").forEach((r) -> {
-                                if (r instanceof JSONObject event) {
-                                    LocalDate eventStart = LocalDate.parse(event.getString("start_time").replaceAll(" ..:..", ""), DateTimeFormatter.ofPattern("M/d/yyyy"));
-                                    // The end_time is optional and thus can be null. So it will default to the start_date. 
-                                    LocalDate eventEnd = eventStart;
-                                    if (! event.isNull("end_time")) eventEnd = LocalDate.parse(event.getString("end_time").replaceAll(" ..:..", ""), DateTimeFormatter.ofPattern("M/d/yyyy"));
-                                    if (eventStart.compareTo(raceDate) <= 0 && eventEnd.compareTo(raceDate) >= 0) {
-                                        event eventRecord = new event(URLDecoder.decode(event.getString("name"), StandardCharsets.UTF_8), event.getInt("event_id"), new SimpleStringProperty("IGNORE"));
-
-                                        if (eventMap.containsKey(event.getInt("event_id"))) {
-                                            eventRecord.div.setValue(eventMap.get(eventRecord.eventID));
-                                        }
-
-                                        logger.debug("Found Event: {} ({})", URLDecoder.decode(event.getString("name"), StandardCharsets.UTF_8), event.getInt("event_id"));
-                                        eventList.add(eventRecord);
-                                    } else {
-                                        logger.debug("Event {} ({}) is NOT on {}", event.getString("name"), event.getInt("event_id"), eventStart, eventEnd);
+                                    if (eventMap.containsKey(event.getInt("event_id"))) {
+                                        eventRecord.div.setValue(eventMap.get(eventRecord.eventID));
                                     }
+
+                                    logger.debug("Found Event: {} ({})", URLDecoder.decode(event.getString("name"), StandardCharsets.UTF_8), event.getInt("event_id"));
+                                    eventList.add(eventRecord);
+                                } else {
+                                    logger.debug("Event {} ({}) is NOT on {}", event.getString("name"), event.getInt("event_id"), eventStart, eventEnd);
+                                }
+                            }
+                        });
+
+                        // Stash the questions
+                        if (rsuResponse.getJSONObject("race").has("questions")) {
+                            Map<Integer, String> rsuQuestions = new HashMap();
+                            rsuResponse.getJSONObject("race").getJSONArray("questions").forEach((q) -> {
+                                if (q instanceof JSONObject question) {
+                                    rsuQuestions.put(question.getInt("question_id"), question.getString("question_text"));
                                 }
                             });
-
-                            // Stash the questions
-                            if (rsuResponse.getJSONObject("race").has("questions")) {
-                                Map<Integer, String> rsuQuestions = new HashMap();
-                                rsuResponse.getJSONObject("race").getJSONArray("questions").forEach((q) -> {
-                                    if (q instanceof JSONObject question) {
-                                        rsuQuestions.put(question.getInt("question_id"), question.getString("question_text"));
-                                    }
-                                });
-                                setupData.put("rsuQuestions", rsuQuestions);
-                            }
-                        } else {
-                            logger.error("Error in RSU Login: {} ", response.body());
+                            setupData.put("rsuQuestions", rsuQuestions);
                         }
                     } else {
-                        logger.error("Error in RSU Login: {} ", response.body());
+                        logger.error("Error in RSU Get Race: {} ", rsuResponse.toString());
                     }
                 } catch (Exception ex) {
                     logger.error("Exception in HttpClient response: ", ex);
