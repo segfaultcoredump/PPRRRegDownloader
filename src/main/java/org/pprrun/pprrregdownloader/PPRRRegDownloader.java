@@ -667,7 +667,7 @@ public class PPRRRegDownloader extends Application {
                 wizard.invalidProperty().unbind();
                 // If there is an existing app config, read it in
 
-                Path downloaderConf = Paths.get(setupData.get("PPRRScoreDir") + "/Config/rsuDownloader.json");
+                Path downloaderConf = Paths.get(setupData.get("PPRRScoreDir") + "/config/rsuDownloader.json");
                 if (downloaderConf.toFile().canRead()) {
                     try {
                         JSONObject confFile = new JSONObject(Files.readString(downloaderConf));
@@ -1321,9 +1321,9 @@ public class PPRRRegDownloader extends Application {
                 logger.debug("Setup Wizard RSU Config File:  {}", rsuConfig.toString(4));
                 try {
                     // Save the mapping config to the rsuDownloader.json file in the PPRRScore race directory
-                    Files.write(Paths.get(setupData.get("PPRRScoreDir") + "/Config/rsuDownloader.json"), rsuConfig.toString(4).getBytes());
+                    Files.write(Paths.get(setupData.get("PPRRScoreDir") + "/config/rsuDownloader.json"), rsuConfig.toString(4).getBytes());
                 } catch (IOException ex) {
-                    logger.error("ERROR: Unable to write to {}", Paths.get(setupData.get("PPRRScoreDir") + "/Config/rsuDownloader.json").toString(), ex);
+                    logger.error("ERROR: Unable to write to {}", Paths.get(setupData.get("PPRRScoreDir") + "/config/rsuDownloader.json").toString(), ex);
                 }
                 // copy the new config up to the main config
                 rsuConfig.keySet().forEach(k -> mainConfig.put(k, rsuConfig.get(k)));
